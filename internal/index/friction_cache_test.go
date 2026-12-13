@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/vshulcz/deja-vu/internal/model"
+	"github.com/vshulcz/deja-vu/internal/query"
 	"github.com/vshulcz/deja-vu/internal/vault"
 )
 
@@ -277,5 +278,115 @@ func TestScanFrictionSessionsVaultEncryptedAndLocked(t *testing.T) {
 	}
 	if err := ScanFrictionSessions(dir, func(SessionMeta, FrictionSessionCache) {}); !errors.Is(err, vault.ErrLocked) {
 		t.Fatalf("locked ScanFrictionSessions err = %v, want vault.ErrLocked", err)
+	}
+}
+
+func TestFrictionCacheAndRetrievalScanCoverage(t *testing.T) {
+	tmp := hermeticIndexEnv(t)
+	emptyDir := filepath.Join(tmp, "empty-idx")
+	if err := os.MkdirAll(filepath.Join(emptyDir+".tmp", "buckets"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeSessions(emptyDir+".tmp", emptyDir, nil, nil, ""); err != nil {
+		t.Fatal(err)
+	}
+	// Empty dir resolves DefaultDir(); empty manifest returns nil immediately.
+	t.Setenv("DEJA_INDEX_DIR", emptyDir)
+	if err := ScanFrictionSessions("", func(SessionMeta, FrictionSessionCache) {
+		t.Fatal("unexpected callback on empty manifest")
+	}); err != nil {
+		t.Fatalf("ScanFrictionSessions empty: %v", err)
+	}
+
+	if frictionLogPrefixIs(filepath.Join(emptyDir, "records.bin"), 1, []byte("short")) {
+		t.Fatal("expected frictionLogPrefixIs to reject short fingerprint")
+	}
+	if frictionCacheComplete(frictionSidecar{}, Manifest{Sessions: map[string]SessionMeta{"a": {}}}) {
+		t.Fatal("expected nil sidecar Sessions to be incomplete")
+	}
+	if frictionCacheComplete(frictionSidecar{Sessions: map[string]FrictionSessionCache{"a": {UpdatedNano: 1}}}, Manifest{Sessions: map[string]SessionMeta{"a": {Updated: time.Unix(0, 2)}}}) {
+		t.Fatal("expected mismatched stamp to be incomplete")
+	}
+
+	dir := filepath.Join(tmp, "edges-idx")
+	if err := os.MkdirAll(filepath.Join(dir+".tmp", "buckets"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	base := time.Date(2026, 8, 6, 12, 0, 0, 0, time.UTC)
+	sessions := []model.Session{
+		{
+			Harness: "claude",
+			From:    "local",
+			ID:      "dup-sig",
+			Project: "proj-e",
+			Path:    "/work/proj-e/e1.jsonl",
+			Started: base,
+			Updated: base.Add(2 * time.Minute),
+			Messages: []model.Message{
+				{Role: "user", Time: base, Text: "run"},
+				{Role: "tool-output", Time: base.Add(10 * time.Second), Text: "bash: command not found: shellcheck"},
+				{Role: "tool-output", Time: base.Add(20 * time.Second), Text: "bash: command not found: shellcheck"},
+			},
+		},
+		{
+			Harness: "claude",
+			From:    "local",
+			ID:      "empty-msgs",
+			Project: "proj-e",
+			Path:    "/work/proj-e/e2.jsonl",
+			Started: base.Add(3 * time.Minute),
+			Updated: base.Add(4 * time.Minute),
+		},
+	}
+	if err := writeSessions(dir+".tmp", dir, sessions, nil, ""); err != nil {
+		t.Fatal(err)
+	}
+
+	beforeScans := frictionCacheScans.Load()
+	got := map[string]FrictionSessionCache{}
+	if err := ScanFrictionSessions(dir, func(m SessionMeta, c FrictionSessionCache) {
+		got[m.ID] = c
+	}); err != nil {
+		t.Fatalf("first ScanFrictionSessions: %v", err)
+	}
+	if len(got["dup-sig"].Hits) != 1 || got["dup-sig"].Hits[0].Line != "bash: command not found: shellcheck" {
+		t.Fatalf("dup-sig hits = %+v, want single deduplicated hit", got["dup-sig"].Hits)
+	}
+	if got["empty-msgs"].HasToolOutput || got["empty-msgs"].HasFriction {
+		t.Fatalf("empty-msgs = %+v, want empty cache entry", got["empty-msgs"])
+	}
+
+	// Second call with warm in-memory memo hits lookupFrictionMemo without scanning.
+	if err := ScanFrictionSessions(dir, func(SessionMeta, FrictionSessionCache) {}); err != nil {
+		t.Fatalf("memo ScanFrictionSessions: %v", err)
+	}
+	if frictionCacheScans.Load() != beforeScans+1 {
+		t.Fatalf("memo hit scanned records.bin: scans=%d, want %d", frictionCacheScans.Load(), beforeScans+1)
+	}
+
+	// Exercise scanUnaddressedRecords branches in retrieval_scan.go:
+	// 1. From mismatch filter (!fromMatches)
+	m, err := readManifest(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := scanUnaddressedRecords(dir, m, query.Options{From: "remote-peer"}, func(Record) {
+		t.Fatal("expected From mismatch to skip all sessions")
+	}); err != nil {
+		t.Fatalf("scanUnaddressedRecords From filter: %v", err)
+	}
+	// 2. wholeLogScanned hook branch
+	var wholeScans int
+	prevHook := wholeLogScanned
+	wholeLogScanned = func() { wholeScans++ }
+	defer func() { wholeLogScanned = prevHook }()
+	var seenRecords int
+	if err := scanUnaddressedRecords(dir, m, query.Options{}, func(Record) {
+		seenRecords++
+	}); err != nil {
+		t.Fatalf("scanUnaddressedRecords wholeLogScanned: %v", err)
+	}
+	if wholeScans != seenRecords || seenRecords == 0 {
+		t.Fatalf("wholeScans=%d seenRecords=%d, want 1 and >0", wholeScans, seenRecords)
 	}
 }
